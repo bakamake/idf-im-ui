@@ -2,6 +2,7 @@ use anyhow::{anyhow, Context, Result};
 use std::{
     env, fs,
     path::{Path, PathBuf},
+    sync::OnceLock,
 };
 
 use log::{debug, warn};
@@ -353,6 +354,185 @@ pub fn get_qemu_prerequisites_based_on_package_manager() -> Vec<&'static str> {
     }
 }
 
+/// A distro-agnostic availability probe for one prerequisite package name.
+///
+/// Virtual environments and custom prefixes (Nix shells, conda envs,
+/// sysroots, Termux-style `$PREFIX` layouts) provide packages outside the
+/// distribution package database, so a name like `libssl-dev` cannot be
+/// resolved with `apt list --installed` there. Each known package name maps
+/// to the generic artifacts it provides, which can be looked up in standard
+/// prefix locations:
+///
+/// - `pkg_config`: the pkg-config module name, if the package ships one.
+/// - `headers`: header paths relative to an include directory. Set only for
+///   development packages, so a bare runtime library never satisfies a
+///   `-dev`/`-devel` requirement.
+/// - `libs`: shared library filename prefixes such as `libssl.so`. Set only
+///   for runtime packages, so the runtime `.so` alone never satisfies a
+///   development requirement.
+struct PackageProbe {
+    pkg_config: Option<&'static str>,
+    headers: &'static [&'static str],
+    libs: &'static [&'static str],
+}
+
+/// Maps a prerequisite package name to its distro-agnostic artifacts.
+fn package_probe(package: &str) -> Option<PackageProbe> {
+    let (pkg_config, headers, libs): (
+        Option<&'static str>,
+        &'static [&'static str],
+        &'static [&'static str],
+    ) = match package {
+        // Development packages: headers or a pkg-config module prove them.
+        "libffi-dev" | "libffi-devel" => (Some("libffi"), &["ffi.h"], &[]),
+        "libssl-dev" | "openssl-devel" | "libopenssl-devel" | "openssl" => {
+            (Some("openssl"), &["openssl/ssl.h"], &[])
+        }
+        // Distributions that ship runtime and development files together.
+        "libffi" => (Some("libffi"), &["ffi.h"], &["libffi.so"]),
+        "libusb" => (
+            Some("libusb-1.0"),
+            &["libusb-1.0/libusb.h"],
+            &["libusb-1.0.so"],
+        ),
+        "libgcrypt" => (Some("libgcrypt"), &["gcrypt.h"], &["libgcrypt.so"]),
+        "glib" | "glib2" => (Some("glib-2.0"), &["glib.h"], &["libglib-2.0.so"]),
+        "pixman" | "pixman-1" => (Some("pixman-1"), &["pixman.h"], &["libpixman-1.so"]),
+        "SDL2" | "sdl2" => (Some("sdl2"), &["SDL2/SDL.h"], &["libSDL2-2.0.so"]),
+        "libslirp" => (Some("slirp"), &["slirp.h"], &["libslirp.so"]),
+        // Runtime-only packages: the shared object itself proves them.
+        "libusb-1.0-0" | "libusb-1_0-0" => (Some("libusb-1.0"), &[], &["libusb-1.0.so"]),
+        "libgcrypt20" => (Some("libgcrypt"), &[], &["libgcrypt.so"]),
+        "libglib2.0-0" => (Some("glib-2.0"), &[], &["libglib-2.0.so"]),
+        "libpixman-1-0" => (Some("pixman-1"), &[], &["libpixman-1.so"]),
+        "libsdl2-2.0-0" | "libSDL2-2_0-0" => (Some("sdl2"), &[], &["libSDL2-2.0.so"]),
+        "libslirp0" => (Some("slirp"), &[], &["libslirp.so"]),
+        _ => return None,
+    };
+    Some(PackageProbe {
+        pkg_config,
+        headers,
+        libs,
+    })
+}
+
+/// Returns true when `pkg-config` can be executed at all.
+fn pkg_config_available() -> bool {
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+    *AVAILABLE.get_or_init(|| {
+        command_executor::execute_command("pkg-config", &["--version"])
+            .map(|output| output.status.success())
+            .unwrap_or(false)
+    })
+}
+
+/// Include directories contributed by virtual environments and custom
+/// prefixes, ahead of the standard system include directories.
+fn include_dirs() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = ["PREFIX", "CONDA_PREFIX"]
+        .iter()
+        .filter_map(|var| env::var_os(var).map(PathBuf::from))
+        .map(|root| root.join("include"))
+        .collect();
+    dirs.push(PathBuf::from("/usr/local/include"));
+    dirs.push(PathBuf::from("/usr/include"));
+    dirs
+}
+
+/// Library directories contributed by virtual environments and custom
+/// prefixes, ahead of the standard system library directories, including
+/// multiarch subdirectories such as `/usr/lib/x86_64-linux-gnu`.
+fn lib_dirs() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = ["PREFIX", "CONDA_PREFIX"]
+        .iter()
+        .filter_map(|var| env::var_os(var).map(PathBuf::from))
+        .flat_map(|root| [root.join("lib"), root.join("lib64")])
+        .collect();
+    for base in ["/usr/local", "/usr", "/lib"] {
+        let base = PathBuf::from(base);
+        dirs.push(base.join("lib"));
+        dirs.push(base.join("lib64"));
+        if let Ok(entries) = fs::read_dir(&base) {
+            for entry in entries.flatten() {
+                if entry.file_name().to_string_lossy().contains("-linux-") {
+                    dirs.push(entry.path());
+                }
+            }
+        }
+    }
+    dirs
+}
+
+/// Matches a shared library file name against a probe prefix like
+/// `libssl.so`: `libssl.so.3` matches, `libssl3.so` does not.
+fn lib_file_matches(prefix: &str, file_name: &str) -> bool {
+    file_name.starts_with(prefix)
+        && file_name[prefix.len()..]
+            .chars()
+            .all(|c| c.is_ascii_digit() || c == '.')
+}
+
+fn shared_library_present(lib_prefix: &str, dirs: &[PathBuf]) -> bool {
+    dirs.iter().any(|dir| {
+        fs::read_dir(dir)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .any(|entry| lib_file_matches(lib_prefix, &entry.file_name().to_string_lossy()))
+            })
+            .unwrap_or(false)
+    })
+}
+
+/// Probes generic prefix locations (`$PREFIX`, `$CONDA_PREFIX`,
+/// `/usr/local`, `/usr`, multiarch library directories) and pkg-config for
+/// a package, independent of the distribution package database. Returns
+/// true when any probe finds the package.
+fn check_package_in_generic_locations(package: &str) -> bool {
+    let Some(probe) = package_probe(package) else {
+        return false;
+    };
+
+    if let Some(module) = probe.pkg_config {
+        if pkg_config_available()
+            && command_executor::execute_command("pkg-config", &["--exists", module])
+                .map(|output| output.status.success())
+                .unwrap_or(false)
+        {
+            debug!("{} found via pkg-config module {}", package, module);
+            return true;
+        }
+    }
+
+    let include = include_dirs();
+    if probe
+        .headers
+        .iter()
+        .any(|header| include.iter().any(|dir| dir.join(header).exists()))
+    {
+        debug!(
+            "{} found via headers in prefix include directories",
+            package
+        );
+        return true;
+    }
+
+    let libs = lib_dirs();
+    if probe
+        .libs
+        .iter()
+        .any(|lib| shared_library_present(lib, &libs))
+    {
+        debug!(
+            "{} found via shared libraries in prefix lib directories",
+            package
+        );
+        return true;
+    }
+
+    false
+}
+
 /// Checks if the given list of tools/packages are installed on the system.
 ///
 /// This is a helper function that contains the core checking logic for different
@@ -375,6 +555,14 @@ fn check_tools_installed(tools: Vec<&'static str>) -> Result<Vec<&'static str>, 
 
 /// Checks if the given list of tools/packages are installed on the system.
 /// This is an internal helper that allows injecting a package manager for testing.
+///
+/// On Linux, the check is layered so that virtual environments and custom
+/// prefixes (Nix shells, conda envs, sysroots) stay compatible with it:
+/// tools are probed on `PATH` first, then known library packages are probed
+/// in generic prefix locations (pkg-config, `$PREFIX`/`$CONDA_PREFIX`,
+/// `/usr/local`, `/usr`), and only the leftovers fall back to the
+/// distribution package database. An unknown or missing package manager does
+/// not fail the whole check; the remaining packages are reported missing.
 ///
 /// # Arguments
 ///
@@ -433,6 +621,18 @@ fn check_tools_with_package_manager(
                         true
                     }
                 }
+            });
+
+            // Virtual environments and custom prefixes (Nix shells, conda
+            // envs, sysroots) provide packages outside the distribution
+            // package database. Probe generic locations first so a
+            // prefix-provided package is not reported missing only because
+            // the host package manager cannot see it.
+            list_of_required_tools.retain(|&tool| {
+                if package_probe(tool).is_none() {
+                    return true;
+                }
+                !check_package_in_generic_locations(tool)
             });
 
             // now check if the tools are installed with the package manager
@@ -527,7 +727,15 @@ fn check_tools_with_package_manager(
                     }
                 }
                 _ => {
-                    return Err("Unsupported package manager".to_string());
+                    // No distribution package database to query (unknown distro,
+                    // containers, prefix-only environments). The generic probe
+                    // above already satisfied what it could; report the rest as
+                    // missing instead of failing the whole check.
+                    debug!(
+                        "No package manager query available for: {:?}",
+                        list_of_required_tools
+                    );
+                    unsatisfied.extend(list_of_required_tools);
                 }
             }
         }
@@ -1438,7 +1646,13 @@ pub async fn install_prerequisites(
                     ));
                 }
                 _ => {
-                    return Err("Unsupported package manager".to_string());
+                    return Err(format!(
+                                    "No usable system package manager found to install packages. \
+                                    Fix: Install these packages inside your environment yourself \
+                                    (system package manager, nix shell, conda, or custom prefix), \
+                                    then rerun eim: {}\nDocs: EIM-E103 in the EIM troubleshooting guide",
+                                    packages_list.join(", ")
+                                ));
                 }
             }
         }
@@ -1756,24 +1970,16 @@ mod tests {
         assert!(!result.shell_failed);
     }
 
-    // Test that check_tools_with_package_manager returns an error (not a panic)
-    // when package_manager is None on Linux.
+    // On Linux, a missing package manager (unknown distro, containers,
+    // prefix-only environments) must not fail the whole check: what PATH or
+    // the generic prefix probes satisfy counts as satisfied, the rest is
+    // reported as missing.
     #[test]
     #[cfg(target_os = "linux")]
     fn test_check_tools_installed_with_none_package_manager() {
-        // On Linux, when package_manager is None (unsupported distro),
-        // the function should return an Err, not panic
-        let tools = vec!["git", "cmake"];
-        let result = check_tools_with_package_manager(tools, None);
-
-        // Should return error message about unsupported package manager
-        assert!(result.is_err());
-        let err_msg = result.unwrap_err();
-        assert!(
-            err_msg.contains("Unsupported package manager"),
-            "Expected error message to contain 'Unsupported package manager', got: {}",
-            err_msg
-        );
+        // A tool name that cannot exist anywhere must be reported missing, not error.
+        let result = check_tools_with_package_manager(vec!["eim-nonexistent-tool-xyz"], None);
+        assert_eq!(result, Ok(vec!["eim-nonexistent-tool-xyz"]));
     }
 
     // Test that check_tools_with_package_manager works correctly with a valid package manager
@@ -1805,20 +2011,71 @@ mod tests {
         }
     }
 
-    // Test that check_tools_with_package_manager returns error for unknown package manager
+    // Test that check_tools_with_package_manager reports leftovers as missing
+    // for an unknown package manager instead of failing the whole check.
     #[test]
     #[cfg(target_os = "linux")]
     fn test_check_tools_installed_with_unknown_package_manager() {
-        let tools = vec!["git", "cmake"];
-        let result = check_tools_with_package_manager(tools, Some("unknown_pm"));
+        let result =
+            check_tools_with_package_manager(vec!["eim-nonexistent-tool-xyz"], Some("unknown_pm"));
+        assert_eq!(result, Ok(vec!["eim-nonexistent-tool-xyz"]));
+    }
 
-        // Should return error message about unsupported package manager
-        assert!(result.is_err());
-        let err_msg = result.unwrap_err();
-        assert!(
-            err_msg.contains("Unsupported package manager"),
-            "Expected error message to contain 'Unsupported package manager', got: {}",
-            err_msg
-        );
+    #[test]
+    fn test_package_probe_covers_all_prerequisite_names() {
+        let names = [
+            "libffi-dev",
+            "libffi-devel",
+            "libffi",
+            "libssl-dev",
+            "openssl-devel",
+            "libopenssl-devel",
+            "openssl",
+            "libusb-1.0-0",
+            "libusb-1_0-0",
+            "libusb",
+            "libgcrypt20",
+            "libgcrypt",
+            "libglib2.0-0",
+            "glib2",
+            "glib",
+            "libpixman-1-0",
+            "pixman",
+            "pixman-1",
+            "libsdl2-2.0-0",
+            "libSDL2-2_0-0",
+            "SDL2",
+            "sdl2",
+            "libslirp0",
+            "libslirp",
+        ];
+        for name in names {
+            assert!(
+                package_probe(name).is_some(),
+                "no generic probe for package name: {}",
+                name
+            );
+        }
+        // Plain tools have no generic library probe.
+        assert!(package_probe("cmake").is_none());
+    }
+
+    #[test]
+    fn test_package_probe_dev_and_runtime_semantics() {
+        let dev = package_probe("libssl-dev").unwrap();
+        assert!(!dev.headers.is_empty());
+        assert!(dev.libs.is_empty());
+
+        let runtime = package_probe("libusb-1.0-0").unwrap();
+        assert!(runtime.headers.is_empty());
+        assert!(!runtime.libs.is_empty());
+    }
+
+    #[test]
+    fn test_lib_file_matches_versioned_sonames_only() {
+        assert!(lib_file_matches("libssl.so", "libssl.so"));
+        assert!(lib_file_matches("libssl.so", "libssl.so.3"));
+        assert!(!lib_file_matches("libssl.so", "libssl3.so"));
+        assert!(!lib_file_matches("libssl.so", "libssl.so.3.tmp"));
     }
 }
