@@ -236,8 +236,10 @@ pub fn get_prerequisites() -> Vec<&'static str> {
 /// # Returns
 ///
 /// A `Vec<&'static str>` containing the names of the packages to be installed.
-/// An empty `Vec` is returned if the operating system is not Linux,
-/// or if the Linux package manager is not recognized.
+/// An empty `Vec` is returned if the operating system is not Linux. On
+/// Linux, NixOS and unrecognized package managers fall back to
+/// distro-independent names that the generic prefix probe understands
+/// (see [`package_probe`]).
 ///
 /// # Linux Package Manager Mappings:
 ///
@@ -275,18 +277,19 @@ pub fn get_general_prerequisites_based_on_package_manager() -> Vec<&'static str>
 /// General prerequisite package names for one Linux package manager.
 ///
 /// For NixOS and unrecognized package managers there is no distribution
-/// package database to name packages after, so a distro-independent list is
-/// returned instead: these names carry a generic prefix probe in
+/// package database to name packages after, so distro-independent names are
+/// returned instead: each name carries a generic prefix probe in
 /// [`package_probe`], so the check works in virtual environments and custom
-/// prefixes even though the names could not be installed by a detected
-/// package manager.
+/// prefixes. On NixOS the names are valid nixpkgs attributes so they can be
+/// passed to `nix shell nixpkgs#<pkg>`.
 fn general_prerequisites_for(package_manager: Option<&'static str>) -> Vec<&'static str> {
     match package_manager {
         Some("apt") => vec!["libffi-dev", "libusb-1.0-0", "libssl-dev"],
         Some("dnf") => vec!["libffi-devel", "libusb", "openssl-devel"],
         Some("pacman") => vec!["libusb", "libffi", "openssl"],
         Some("zypper") => vec!["libusb-1_0-0", "libffi-devel", "libopenssl-devel"],
-        _ => vec!["libffi-dev", "libusb-1.0-0", "libssl-dev"],
+        Some("nix") => vec!["libffi", "libusb1", "openssl"],
+        _ => vec!["libffi", "libusb", "openssl"],
     }
 }
 
@@ -300,8 +303,9 @@ fn general_prerequisites_for(package_manager: Option<&'static str>) -> Vec<&'sta
 /// # Returns
 ///
 /// A `Vec<&'static str>` containing the names of the packages to be installed.
-/// An empty `Vec` is returned if the operating system is Windows,
-/// or if the Linux package manager is not recognized.
+/// An empty `Vec` is returned if the operating system is Windows. On Linux,
+/// NixOS and unrecognized package managers fall back to distro-independent
+/// names that the generic prefix probe understands (see [`package_probe`]).
 ///
 /// # Linux Package Manager Mappings:
 ///
@@ -371,13 +375,8 @@ fn qemu_prerequisites_for(package_manager: Option<&'static str>) -> Vec<&'static
             "libSDL2-2_0-0",
             "libslirp",
         ],
-        _ => vec![
-            "libgcrypt20",
-            "libglib2.0-0",
-            "libpixman-1-0",
-            "libsdl2-2.0-0",
-            "libslirp0",
-        ],
+        Some("nix") => vec!["libgcrypt", "glib", "pixman", "SDL2", "libslirp"],
+        _ => vec!["libgcrypt", "glib", "pixman", "sdl2", "libslirp"],
     }
 }
 
@@ -390,8 +389,10 @@ fn qemu_prerequisites_for(package_manager: Option<&'static str>) -> Vec<&'static
 /// to the generic artifacts it provides, which can be looked up in standard
 /// prefix locations:
 ///
-/// - `pkg_config`: the pkg-config module name, if the package ships one and
-///   the module itself implies the library is usable (development packages).
+/// - `pkg_config`: the pkg-config module name, if the package ships one. For
+///   development packages the module's existence is enough; for runtime
+///   packages it only resolves library directories, where the shared object
+///   must still be present.
 /// - `headers`: header paths relative to an include directory. Set only for
 ///   development packages, so a bare runtime library never satisfies a
 ///   `-dev`/`-devel` requirement.
@@ -419,7 +420,7 @@ fn package_probe(package: &str) -> Option<PackageProbe> {
         }
         // Distributions that ship runtime and development files together.
         "libffi" => (Some("libffi"), &["ffi.h"], &["libffi.so"]),
-        "libusb" => (
+        "libusb" | "libusb1" => (
             Some("libusb-1.0"),
             &["libusb-1.0/libusb.h"],
             &["libusb-1.0.so"],
@@ -429,16 +430,15 @@ fn package_probe(package: &str) -> Option<PackageProbe> {
         "pixman" | "pixman-1" => (Some("pixman-1"), &["pixman.h"], &["libpixman-1.so"]),
         "SDL2" | "sdl2" => (Some("sdl2"), &["SDL2/SDL.h"], &["libSDL2-2.0.so"]),
         "libslirp" => (Some("slirp"), &["slirp.h"], &["libslirp.so"]),
-        // Runtime-only packages: the shared object itself proves them.
-        // pkg-config metadata is deliberately not accepted here: a .pc file
-        // describes the package but does not guarantee the shared object is
-        // actually loadable.
-        "libusb-1.0-0" | "libusb-1_0-0" => (None, &[], &["libusb-1.0.so"]),
-        "libgcrypt20" => (None, &[], &["libgcrypt.so"]),
-        "libglib2.0-0" => (None, &[], &["libglib-2.0.so"]),
-        "libpixman-1-0" => (None, &[], &["libpixman-1.so"]),
-        "libsdl2-2.0-0" | "libSDL2-2_0-0" => (None, &[], &["libSDL2-2.0.so"]),
-        "libslirp0" => (None, &[], &["libslirp.so"]),
+        // Runtime-only packages: the shared object itself proves them. The
+        // pkg-config module, when present, only resolves library directories
+        // (e.g. Nix store paths) that are then checked for the shared object.
+        "libusb-1.0-0" | "libusb-1_0-0" => (Some("libusb-1.0"), &[], &["libusb-1.0.so"]),
+        "libgcrypt20" => (Some("libgcrypt"), &[], &["libgcrypt.so"]),
+        "libglib2.0-0" => (Some("glib-2.0"), &[], &["libglib-2.0.so"]),
+        "libpixman-1-0" => (Some("pixman-1"), &[], &["libpixman-1.so"]),
+        "libsdl2-2.0-0" | "libSDL2-2_0-0" => (Some("sdl2"), &[], &["libSDL2-2.0.so"]),
+        "libslirp0" => (Some("slirp"), &[], &["libslirp.so"]),
         _ => return None,
     };
     Some(PackageProbe {
@@ -468,6 +468,99 @@ fn env_roots() -> Vec<PathBuf> {
         .collect()
 }
 
+/// Prefix roots that hold libraries in Nix environments: the active profiles
+/// (`NIX_PROFILES`), the user profile, the system profile on NixOS and the
+/// default profile.
+fn nix_profile_roots() -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = env::var_os("NIX_PROFILES")
+        .map(|profiles| {
+            profiles
+                .to_string_lossy()
+                .split_whitespace()
+                .map(PathBuf::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some(home) = env::var_os("HOME") {
+        roots.push(PathBuf::from(home).join(".nix-profile"));
+    }
+    roots.push(PathBuf::from("/run/current-system/sw"));
+    roots.push(PathBuf::from("/nix/var/nix/profiles/default"));
+    roots
+}
+
+/// Extracts directories from a whitespace-separated flag string, keeping
+/// tokens that start with `flag_prefix` (e.g. `-L` in `NIX_LDFLAGS` or
+/// pkg-config `--libs-only-L` output).
+fn parse_flag_dirs(value: &str, flag_prefix: &str) -> Vec<PathBuf> {
+    value
+        .split_whitespace()
+        .filter_map(|token| token.strip_prefix(flag_prefix))
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .collect()
+}
+
+/// Extracts include directories from a compiler flag string such as
+/// `NIX_CFLAGS_COMPILE`: `-I<dir>` and `-isystem <dir>` forms.
+fn parse_include_flag_dirs(value: &str) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut tokens = value.split_whitespace();
+    while let Some(token) = tokens.next() {
+        if token == "-isystem" {
+            if let Some(dir) = tokens.next() {
+                dirs.push(PathBuf::from(dir));
+            }
+        } else if let Some(dir) = token.strip_prefix("-I") {
+            if !dir.is_empty() {
+                dirs.push(PathBuf::from(dir));
+            }
+        }
+    }
+    dirs
+}
+
+/// Library directories reported by pkg-config for a module: the `libdir`
+/// variable and any `-L` directories from `--libs-only-L`. Used to locate
+/// libraries in environments whose paths are not standard prefixes, such as
+/// Nix store paths referenced by a `.pc` file.
+fn pkg_config_lib_dirs(module: &str) -> Vec<PathBuf> {
+    if !pkg_config_available() {
+        return vec![];
+    }
+    let mut dirs = Vec::new();
+    if let Ok(output) =
+        command_executor::execute_command("pkg-config", &["--variable=libdir", module])
+    {
+        if output.status.success() {
+            dirs.extend(
+                String::from_utf8_lossy(&output.stdout)
+                    .split_whitespace()
+                    .map(PathBuf::from),
+            );
+        }
+    }
+    if let Ok(output) = command_executor::execute_command("pkg-config", &["--libs-only-L", module])
+    {
+        if output.status.success() {
+            dirs.extend(parse_flag_dirs(
+                &String::from_utf8_lossy(&output.stdout),
+                "-L",
+            ));
+        }
+    }
+    dirs
+}
+
+/// Returns true when `pkg-config` can resolve a module in the active
+/// environment.
+fn pkg_config_module_exists(module: &str) -> bool {
+    pkg_config_available()
+        && command_executor::execute_command("pkg-config", &["--exists", module])
+            .map(|output| output.status.success())
+            .unwrap_or(false)
+}
+
 /// Multiarch library directories such as `/usr/lib/x86_64-linux-gnu`,
 /// found by listing the direct children of a library directory.
 fn multiarch_children(dir: &Path) -> Vec<PathBuf> {
@@ -493,18 +586,24 @@ fn include_dirs() -> Vec<PathBuf> {
         .iter()
         .flat_map(|root| [root.join("include"), root.join("usr/include")])
         .collect();
+    dirs.extend(nix_profile_roots().iter().map(|root| root.join("include")));
+    if let Some(flags) = env::var_os("NIX_CFLAGS_COMPILE") {
+        dirs.extend(parse_include_flag_dirs(&flags.to_string_lossy()));
+    }
     dirs.push(PathBuf::from("/usr/local/include"));
     dirs.push(PathBuf::from("/usr/include"));
     dirs
 }
 
-/// Library directories contributed by virtual environments, custom prefixes
-/// and sysroots, ahead of the standard system library directories, including
-/// multiarch subdirectories such as `/usr/lib/x86_64-linux-gnu` and the
-/// loader path from `LD_LIBRARY_PATH`.
+/// Library directories contributed by virtual environments, custom prefixes,
+/// sysroots and Nix profiles, ahead of the standard system library
+/// directories, including multiarch subdirectories such as
+/// `/usr/lib/x86_64-linux-gnu`, `NIX_LDFLAGS` `-L` entries and the loader
+/// path from `LD_LIBRARY_PATH`.
 fn lib_dirs() -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::new();
-    for root in env_roots() {
+    let roots = env_roots().into_iter().chain(nix_profile_roots());
+    for root in roots {
         for sub in ["lib", "lib64", "usr/lib", "usr/lib64"] {
             let dir = root.join(sub);
             dirs.push(dir.clone());
@@ -522,6 +621,9 @@ fn lib_dirs() -> Vec<PathBuf> {
         let dir = PathBuf::from(dir);
         dirs.push(dir.clone());
         dirs.extend(multiarch_children(&dir));
+    }
+    if let Some(ld_flags) = env::var_os("NIX_LDFLAGS") {
+        dirs.extend(parse_flag_dirs(&ld_flags.to_string_lossy(), "-L"));
     }
     if let Some(loader_path) = env::var_os("LD_LIBRARY_PATH") {
         dirs.extend(
@@ -565,41 +667,63 @@ fn check_package_in_generic_locations(package: &str) -> bool {
         return false;
     };
 
-    if let Some(module) = probe.pkg_config {
-        if pkg_config_available()
-            && command_executor::execute_command("pkg-config", &["--exists", module])
-                .map(|output| output.status.success())
-                .unwrap_or(false)
+    let module_exists = probe
+        .pkg_config
+        .map(pkg_config_module_exists)
+        .unwrap_or(false);
+
+    // Development packages are proven by their pkg-config module or headers.
+    if !probe.headers.is_empty() {
+        if module_exists {
+            debug!("{} found via pkg-config module", package);
+            return true;
+        }
+        let include = include_dirs();
+        if probe
+            .headers
+            .iter()
+            .any(|header| include.iter().any(|dir| dir.join(header).exists()))
         {
-            debug!("{} found via pkg-config module {}", package, module);
+            debug!(
+                "{} found via headers in prefix include directories",
+                package
+            );
             return true;
         }
     }
 
-    let include = include_dirs();
-    if probe
-        .headers
-        .iter()
-        .any(|header| include.iter().any(|dir| dir.join(header).exists()))
-    {
-        debug!(
-            "{} found via headers in prefix include directories",
-            package
-        );
-        return true;
-    }
-
-    let libs = lib_dirs();
-    if probe
-        .libs
-        .iter()
-        .any(|lib| shared_library_present(lib, &libs))
-    {
-        debug!(
-            "{} found via shared libraries in prefix lib directories",
-            package
-        );
-        return true;
+    // Runtime packages require the shared object itself, in standard prefix
+    // locations or in the library directories resolved by pkg-config (which
+    // is how Nix store paths become visible).
+    if !probe.libs.is_empty() {
+        let libs = lib_dirs();
+        if probe
+            .libs
+            .iter()
+            .any(|lib| shared_library_present(lib, &libs))
+        {
+            debug!(
+                "{} found via shared libraries in prefix lib directories",
+                package
+            );
+            return true;
+        }
+        if module_exists {
+            if let Some(module) = probe.pkg_config {
+                let resolved = pkg_config_lib_dirs(module);
+                if probe
+                    .libs
+                    .iter()
+                    .any(|lib| shared_library_present(lib, &resolved))
+                {
+                    debug!(
+                        "{} found via shared libraries in pkg-config resolved directories",
+                        package
+                    );
+                    return true;
+                }
+            }
+        }
     }
 
     false
@@ -2148,28 +2272,74 @@ mod tests {
         assert!(dev.libs.is_empty());
 
         let runtime = package_probe("libusb-1.0-0").unwrap();
-        // Runtime packages must be proven by the shared object itself, not by
-        // pkg-config metadata alone.
-        assert!(runtime.pkg_config.is_none());
+        // Runtime packages must be proven by the shared object itself; their
+        // pkg-config module only resolves library directories, and no headers
+        // are accepted for them.
+        assert!(runtime.pkg_config.is_some());
         assert!(runtime.headers.is_empty());
         assert!(!runtime.libs.is_empty());
     }
 
     #[test]
+    fn test_parse_flag_dirs() {
+        let dirs = parse_flag_dirs(
+            "-L/nix/store/abc-libusb-1.0/lib -L/opt/conda/lib -lfoo -Wl,-rpath",
+            "-L",
+        );
+        assert_eq!(
+            dirs,
+            vec![
+                PathBuf::from("/nix/store/abc-libusb-1.0/lib"),
+                PathBuf::from("/opt/conda/lib")
+            ]
+        );
+    }
+
+    #[test]
+    fn test_parse_include_flag_dirs() {
+        let dirs = parse_include_flag_dirs(
+            "-isystem /nix/store/abc-openssl/include -I/opt/conda/include -DFOO",
+        );
+        assert_eq!(
+            dirs,
+            vec![
+                PathBuf::from("/nix/store/abc-openssl/include"),
+                PathBuf::from("/opt/conda/include")
+            ]
+        );
+    }
+
+    #[test]
     fn test_prerequisites_fall_back_to_distro_independent_names() {
-        let general = general_prerequisites_for(Some("nix"));
-        assert!(!general.is_empty());
-        assert!(general.iter().all(|name| package_probe(name).is_some()));
+        // On NixOS the fallback names are valid nixpkgs attributes, so the
+        // recovery command `nix shell nixpkgs#<pkg>` works with them.
+        let general_nix = general_prerequisites_for(Some("nix"));
+        assert_eq!(general_nix, vec!["libffi", "libusb1", "openssl"]);
+        assert!(general_nix.iter().all(|name| package_probe(name).is_some()));
 
+        let qemu_nix = qemu_prerequisites_for(Some("nix"));
+        assert_eq!(
+            qemu_nix,
+            vec!["libgcrypt", "glib", "pixman", "SDL2", "libslirp"]
+        );
+        assert!(qemu_nix.iter().all(|name| package_probe(name).is_some()));
+
+        // Unrecognized package managers get distro-independent names too,
+        // all probe-able.
         let general_unknown = general_prerequisites_for(None);
-        assert_eq!(general_unknown, general);
-
-        let qemu = qemu_prerequisites_for(Some("nix"));
-        assert!(!qemu.is_empty());
-        assert!(qemu.iter().all(|name| package_probe(name).is_some()));
+        assert_eq!(general_unknown, vec!["libffi", "libusb", "openssl"]);
+        assert!(general_unknown
+            .iter()
+            .all(|name| package_probe(name).is_some()));
 
         let qemu_unknown = qemu_prerequisites_for(None);
-        assert_eq!(qemu_unknown, qemu);
+        assert_eq!(
+            qemu_unknown,
+            vec!["libgcrypt", "glib", "pixman", "sdl2", "libslirp"]
+        );
+        assert!(qemu_unknown
+            .iter()
+            .all(|name| package_probe(name).is_some()));
 
         // Detected package managers keep their distro-specific names.
         assert_eq!(
