@@ -2,6 +2,7 @@ use anyhow::{anyhow, Context, Result};
 use std::{
     env, fs,
     path::{Path, PathBuf},
+    sync::OnceLock,
 };
 
 use log::{debug, warn};
@@ -235,8 +236,10 @@ pub fn get_prerequisites() -> Vec<&'static str> {
 /// # Returns
 ///
 /// A `Vec<&'static str>` containing the names of the packages to be installed.
-/// An empty `Vec` is returned if the operating system is not Linux,
-/// or if the Linux package manager is not recognized.
+/// An empty `Vec` is returned if the operating system is not Linux. On
+/// Linux, NixOS and unrecognized package managers fall back to
+/// distro-independent names that the generic prefix probe understands
+/// (see [`package_probe`]).
 ///
 /// # Linux Package Manager Mappings:
 ///
@@ -260,18 +263,33 @@ pub fn get_prerequisites() -> Vec<&'static str> {
 ///   - `libffi-devel`: Development headers for Foreign Function Interface.
 ///   - `libopenssl-devel`: Development headers for OpenSSL.
 ///
-/// For other operating systems (Windows, macOS) or unrecognized Linux package managers,
-/// an empty vector is returned.
+/// For operating systems other than Linux, an empty vector is returned. On
+/// Linux, NixOS and unrecognized package managers fall back to a
+/// distro-independent list that the generic prefix probe understands
+/// (see [`package_probe`]).
 pub fn get_general_prerequisites_based_on_package_manager() -> Vec<&'static str> {
     match std::env::consts::OS {
-        "linux" => match determine_package_manager() {
-            Some("apt") => vec!["libffi-dev", "libusb-1.0-0", "libssl-dev"],
-            Some("dnf") => vec!["libffi-devel", "libusb", "openssl-devel"],
-            Some("pacman") => vec!["libusb", "libffi", "openssl"],
-            Some("zypper") => vec!["libusb-1_0-0", "libffi-devel", "libopenssl-devel"],
-            _ => vec![],
-        },
+        "linux" => general_prerequisites_for(determine_package_manager()),
         _ => vec![],
+    }
+}
+
+/// General prerequisite package names for one Linux package manager.
+///
+/// For NixOS and unrecognized package managers there is no distribution
+/// package database to name packages after, so distro-independent names are
+/// returned instead: each name carries a generic prefix probe in
+/// [`package_probe`], so the check works in virtual environments and custom
+/// prefixes. On NixOS the names are valid nixpkgs attributes so they can be
+/// passed to `nix shell nixpkgs#<pkg>`.
+fn general_prerequisites_for(package_manager: Option<&'static str>) -> Vec<&'static str> {
+    match package_manager {
+        Some("apt") => vec!["libffi-dev", "libusb-1.0-0", "libssl-dev"],
+        Some("dnf") => vec!["libffi-devel", "libusb", "openssl-devel"],
+        Some("pacman") => vec!["libusb", "libffi", "openssl"],
+        Some("zypper") => vec!["libusb-1_0-0", "libffi-devel", "libopenssl-devel"],
+        Some("nix") => vec!["libffi", "libusb1", "openssl"],
+        _ => vec!["libffi", "libusb", "openssl"],
     }
 }
 
@@ -285,8 +303,9 @@ pub fn get_general_prerequisites_based_on_package_manager() -> Vec<&'static str>
 /// # Returns
 ///
 /// A `Vec<&'static str>` containing the names of the packages to be installed.
-/// An empty `Vec` is returned if the operating system is Windows,
-/// or if the Linux package manager is not recognized.
+/// An empty `Vec` is returned if the operating system is Windows. On Linux,
+/// NixOS and unrecognized package managers fall back to distro-independent
+/// names that the generic prefix probe understands (see [`package_probe`]).
 ///
 /// # Linux Package Manager Mappings:
 ///
@@ -325,32 +344,389 @@ pub fn get_general_prerequisites_based_on_package_manager() -> Vec<&'static str>
 /// - `sdl2`: Runtime library for SDL2 (QEMU dependency).
 /// - `libslirp`: Runtime library for SLIRP user-mode networking (QEMU dependency).
 ///
-/// For Windows or unrecognized Linux package managers, an empty vector is returned.
+/// For Windows, an empty vector is returned. On Linux, NixOS and
+/// unrecognized package managers fall back to a distro-independent list that
+/// the generic prefix probe understands (see [`package_probe`]).
 pub fn get_qemu_prerequisites_based_on_package_manager() -> Vec<&'static str> {
     match std::env::consts::OS {
-        "linux" => match determine_package_manager() {
-            Some("apt") => vec![
-                "libgcrypt20",
-                "libglib2.0-0",
-                "libpixman-1-0",
-                "libsdl2-2.0-0",
-                "libslirp0",
-            ],
-
-            Some("dnf") => vec!["libgcrypt", "glib2", "pixman", "SDL2", "libslirp"],
-            Some("pacman") => vec!["libgcrypt", "glib", "pixman", "sdl2", "libslirp"],
-            Some("zypper") => vec![
-                "libgcrypt20",
-                "glib2",
-                "pixman-1",
-                "libSDL2-2_0-0",
-                "libslirp",
-            ],
-            _ => vec![],
-        },
+        "linux" => qemu_prerequisites_for(determine_package_manager()),
         "macos" => vec!["libgcrypt", "glib", "pixman", "sdl2", "libslirp"],
         _ => vec![],
     }
+}
+
+/// QEMU prerequisite package names for one Linux package manager, with the
+/// same distro-independent fallback as [`general_prerequisites_for`].
+fn qemu_prerequisites_for(package_manager: Option<&'static str>) -> Vec<&'static str> {
+    match package_manager {
+        Some("apt") => vec![
+            "libgcrypt20",
+            "libglib2.0-0",
+            "libpixman-1-0",
+            "libsdl2-2.0-0",
+            "libslirp0",
+        ],
+        Some("dnf") => vec!["libgcrypt", "glib2", "pixman", "SDL2", "libslirp"],
+        Some("pacman") => vec!["libgcrypt", "glib", "pixman", "sdl2", "libslirp"],
+        Some("zypper") => vec![
+            "libgcrypt20",
+            "glib2",
+            "pixman-1",
+            "libSDL2-2_0-0",
+            "libslirp",
+        ],
+        Some("nix") => vec!["libgcrypt", "glib", "pixman", "SDL2", "libslirp"],
+        _ => vec!["libgcrypt", "glib", "pixman", "sdl2", "libslirp"],
+    }
+}
+
+/// A distro-agnostic availability probe for one prerequisite package name.
+///
+/// Virtual environments and custom prefixes (Nix shells, conda envs,
+/// sysroots, Termux-style `$PREFIX` layouts) provide packages outside the
+/// distribution package database, so a name like `libssl-dev` cannot be
+/// resolved with `apt list --installed` there. Each known package name maps
+/// to the generic artifacts it provides, which can be looked up in standard
+/// prefix locations:
+///
+/// - `pkg_config`: the pkg-config module name, if the package ships one. For
+///   development packages the module's existence is enough; for runtime
+///   packages it only resolves library directories, where the shared object
+///   must still be present.
+/// - `headers`: header paths relative to an include directory. Set only for
+///   development packages, so a bare runtime library never satisfies a
+///   `-dev`/`-devel` requirement.
+/// - `libs`: shared library filename prefixes such as `libssl.so`. Set only
+///   for runtime packages, so the runtime `.so` alone never satisfies a
+///   development requirement, and runtime packages are only proven by an
+///   actually present shared object.
+struct PackageProbe {
+    pkg_config: Option<&'static str>,
+    headers: &'static [&'static str],
+    libs: &'static [&'static str],
+}
+
+/// Maps a prerequisite package name to its distro-agnostic artifacts.
+fn package_probe(package: &str) -> Option<PackageProbe> {
+    let (pkg_config, headers, libs): (
+        Option<&'static str>,
+        &'static [&'static str],
+        &'static [&'static str],
+    ) = match package {
+        // Development packages: headers or a pkg-config module prove them.
+        "libffi-dev" | "libffi-devel" => (Some("libffi"), &["ffi.h"], &[]),
+        "libssl-dev" | "openssl-devel" | "libopenssl-devel" | "openssl" => {
+            (Some("openssl"), &["openssl/ssl.h"], &[])
+        }
+        // Distributions that ship runtime and development files together.
+        "libffi" => (Some("libffi"), &["ffi.h"], &["libffi.so"]),
+        "libusb" | "libusb1" => (
+            Some("libusb-1.0"),
+            &["libusb-1.0/libusb.h"],
+            &["libusb-1.0.so"],
+        ),
+        "libgcrypt" => (Some("libgcrypt"), &["gcrypt.h"], &["libgcrypt.so"]),
+        "glib" | "glib2" => (Some("glib-2.0"), &["glib.h"], &["libglib-2.0.so"]),
+        "pixman" | "pixman-1" => (Some("pixman-1"), &["pixman.h"], &["libpixman-1.so"]),
+        "SDL2" | "sdl2" => (Some("sdl2"), &["SDL2/SDL.h"], &["libSDL2-2.0.so"]),
+        "libslirp" => (Some("slirp"), &["slirp.h"], &["libslirp.so"]),
+        // Runtime-only packages: the shared object itself proves them. The
+        // pkg-config module, when present, only resolves library directories
+        // (e.g. Nix store paths) that are then checked for the shared object.
+        "libusb-1.0-0" | "libusb-1_0-0" => (Some("libusb-1.0"), &[], &["libusb-1.0.so"]),
+        "libgcrypt20" => (Some("libgcrypt"), &[], &["libgcrypt.so"]),
+        "libglib2.0-0" => (Some("glib-2.0"), &[], &["libglib-2.0.so"]),
+        "libpixman-1-0" => (Some("pixman-1"), &[], &["libpixman-1.so"]),
+        "libsdl2-2.0-0" | "libSDL2-2_0-0" => (Some("sdl2"), &[], &["libSDL2-2.0.so"]),
+        "libslirp0" => (Some("slirp"), &[], &["libslirp.so"]),
+        _ => return None,
+    };
+    Some(PackageProbe {
+        pkg_config,
+        headers,
+        libs,
+    })
+}
+
+/// Returns true when `pkg-config` can be executed at all.
+fn pkg_config_available() -> bool {
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+    *AVAILABLE.get_or_init(|| {
+        command_executor::execute_command("pkg-config", &["--version"])
+            .map(|output| output.status.success())
+            .unwrap_or(false)
+    })
+}
+
+/// Environment variables pointing at virtual environment or custom prefix
+/// roots, including cross-compilation sysroots (`SYSROOT`,
+/// `SDKTARGETSYSROOT`).
+fn env_roots() -> Vec<PathBuf> {
+    ["PREFIX", "CONDA_PREFIX", "SYSROOT", "SDKTARGETSYSROOT"]
+        .iter()
+        .filter_map(|var| env::var_os(var).map(PathBuf::from))
+        .collect()
+}
+
+/// Prefix roots that hold libraries in Nix environments: the active profiles
+/// (`NIX_PROFILES`), the user profile, the system profile on NixOS and the
+/// default profile.
+fn nix_profile_roots() -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = env::var_os("NIX_PROFILES")
+        .map(|profiles| {
+            profiles
+                .to_string_lossy()
+                .split_whitespace()
+                .map(PathBuf::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some(home) = env::var_os("HOME") {
+        roots.push(PathBuf::from(home).join(".nix-profile"));
+    }
+    roots.push(PathBuf::from("/run/current-system/sw"));
+    roots.push(PathBuf::from("/nix/var/nix/profiles/default"));
+    roots
+}
+
+/// Extracts directories from a whitespace-separated flag string, keeping
+/// tokens that start with `flag_prefix` (e.g. `-L` in `NIX_LDFLAGS` or
+/// pkg-config `--libs-only-L` output).
+fn parse_flag_dirs(value: &str, flag_prefix: &str) -> Vec<PathBuf> {
+    value
+        .split_whitespace()
+        .filter_map(|token| token.strip_prefix(flag_prefix))
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .collect()
+}
+
+/// Extracts include directories from a compiler flag string such as
+/// `NIX_CFLAGS_COMPILE`: `-I<dir>` and `-isystem <dir>` forms.
+fn parse_include_flag_dirs(value: &str) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut tokens = value.split_whitespace();
+    while let Some(token) = tokens.next() {
+        if token == "-isystem" {
+            if let Some(dir) = tokens.next() {
+                dirs.push(PathBuf::from(dir));
+            }
+        } else if let Some(dir) = token.strip_prefix("-I") {
+            if !dir.is_empty() {
+                dirs.push(PathBuf::from(dir));
+            }
+        }
+    }
+    dirs
+}
+
+/// Library directories reported by pkg-config for a module: the `libdir`
+/// variable and any `-L` directories from `--libs-only-L`. Used to locate
+/// libraries in environments whose paths are not standard prefixes, such as
+/// Nix store paths referenced by a `.pc` file.
+fn pkg_config_lib_dirs(module: &str) -> Vec<PathBuf> {
+    if !pkg_config_available() {
+        return vec![];
+    }
+    let mut dirs = Vec::new();
+    if let Ok(output) =
+        command_executor::execute_command("pkg-config", &["--variable=libdir", module])
+    {
+        if output.status.success() {
+            dirs.extend(
+                String::from_utf8_lossy(&output.stdout)
+                    .split_whitespace()
+                    .map(PathBuf::from),
+            );
+        }
+    }
+    if let Ok(output) = command_executor::execute_command("pkg-config", &["--libs-only-L", module])
+    {
+        if output.status.success() {
+            dirs.extend(parse_flag_dirs(
+                &String::from_utf8_lossy(&output.stdout),
+                "-L",
+            ));
+        }
+    }
+    dirs
+}
+
+/// Returns true when `pkg-config` can resolve a module in the active
+/// environment.
+fn pkg_config_module_exists(module: &str) -> bool {
+    pkg_config_available()
+        && command_executor::execute_command("pkg-config", &["--exists", module])
+            .map(|output| output.status.success())
+            .unwrap_or(false)
+}
+
+/// Multiarch library directories such as `/usr/lib/x86_64-linux-gnu`,
+/// found by listing the direct children of a library directory.
+fn multiarch_children(dir: &Path) -> Vec<PathBuf> {
+    fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| {
+                    path.file_name()
+                        .map(|name| name.to_string_lossy().contains("-linux-"))
+                        .unwrap_or(false)
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Include directories contributed by virtual environments, custom prefixes
+/// and sysroots, ahead of the standard system include directories.
+fn include_dirs() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = env_roots()
+        .iter()
+        .flat_map(|root| [root.join("include"), root.join("usr/include")])
+        .collect();
+    dirs.extend(nix_profile_roots().iter().map(|root| root.join("include")));
+    if let Some(flags) = env::var_os("NIX_CFLAGS_COMPILE") {
+        dirs.extend(parse_include_flag_dirs(&flags.to_string_lossy()));
+    }
+    dirs.push(PathBuf::from("/usr/local/include"));
+    dirs.push(PathBuf::from("/usr/include"));
+    dirs
+}
+
+/// Library directories contributed by virtual environments, custom prefixes,
+/// sysroots and Nix profiles, ahead of the standard system library
+/// directories, including multiarch subdirectories such as
+/// `/usr/lib/x86_64-linux-gnu`, `NIX_LDFLAGS` `-L` entries and the loader
+/// path from `LD_LIBRARY_PATH`.
+fn lib_dirs() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let roots = env_roots().into_iter().chain(nix_profile_roots());
+    for root in roots {
+        for sub in ["lib", "lib64", "usr/lib", "usr/lib64"] {
+            let dir = root.join(sub);
+            dirs.push(dir.clone());
+            dirs.extend(multiarch_children(&dir));
+        }
+    }
+    for dir in [
+        "/usr/local/lib",
+        "/usr/local/lib64",
+        "/usr/lib",
+        "/usr/lib64",
+        "/lib",
+        "/lib64",
+    ] {
+        let dir = PathBuf::from(dir);
+        dirs.push(dir.clone());
+        dirs.extend(multiarch_children(&dir));
+    }
+    if let Some(ld_flags) = env::var_os("NIX_LDFLAGS") {
+        dirs.extend(parse_flag_dirs(&ld_flags.to_string_lossy(), "-L"));
+    }
+    if let Some(loader_path) = env::var_os("LD_LIBRARY_PATH") {
+        dirs.extend(
+            loader_path
+                .to_string_lossy()
+                .split(':')
+                .filter(|entry| !entry.is_empty())
+                .map(PathBuf::from),
+        );
+    }
+    dirs
+}
+
+/// Matches a shared library file name against a probe prefix like
+/// `libssl.so`: `libssl.so.3` matches, `libssl3.so` does not.
+fn lib_file_matches(prefix: &str, file_name: &str) -> bool {
+    file_name.starts_with(prefix)
+        && file_name[prefix.len()..]
+            .chars()
+            .all(|c| c.is_ascii_digit() || c == '.')
+}
+
+fn shared_library_present(lib_prefix: &str, dirs: &[PathBuf]) -> bool {
+    dirs.iter().any(|dir| {
+        fs::read_dir(dir)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .any(|entry| lib_file_matches(lib_prefix, &entry.file_name().to_string_lossy()))
+            })
+            .unwrap_or(false)
+    })
+}
+
+/// Probes generic prefix locations (`$PREFIX`, `$CONDA_PREFIX`,
+/// `/usr/local`, `/usr`, multiarch library directories) and pkg-config for
+/// a package, independent of the distribution package database. Returns
+/// true when any probe finds the package.
+fn check_package_in_generic_locations(package: &str) -> bool {
+    let Some(probe) = package_probe(package) else {
+        return false;
+    };
+
+    let module_exists = probe
+        .pkg_config
+        .map(pkg_config_module_exists)
+        .unwrap_or(false);
+
+    // Development packages are proven by their pkg-config module or headers.
+    if !probe.headers.is_empty() {
+        if module_exists {
+            debug!("{} found via pkg-config module", package);
+            return true;
+        }
+        let include = include_dirs();
+        if probe
+            .headers
+            .iter()
+            .any(|header| include.iter().any(|dir| dir.join(header).exists()))
+        {
+            debug!(
+                "{} found via headers in prefix include directories",
+                package
+            );
+            return true;
+        }
+    }
+
+    // Runtime packages require the shared object itself, in standard prefix
+    // locations or in the library directories resolved by pkg-config (which
+    // is how Nix store paths become visible).
+    if !probe.libs.is_empty() {
+        let libs = lib_dirs();
+        if probe
+            .libs
+            .iter()
+            .any(|lib| shared_library_present(lib, &libs))
+        {
+            debug!(
+                "{} found via shared libraries in prefix lib directories",
+                package
+            );
+            return true;
+        }
+        if module_exists {
+            if let Some(module) = probe.pkg_config {
+                let resolved = pkg_config_lib_dirs(module);
+                if probe
+                    .libs
+                    .iter()
+                    .any(|lib| shared_library_present(lib, &resolved))
+                {
+                    debug!(
+                        "{} found via shared libraries in pkg-config resolved directories",
+                        package
+                    );
+                    return true;
+                }
+            }
+        }
+    }
+
+    false
 }
 
 /// Checks if the given list of tools/packages are installed on the system.
@@ -375,6 +751,14 @@ fn check_tools_installed(tools: Vec<&'static str>) -> Result<Vec<&'static str>, 
 
 /// Checks if the given list of tools/packages are installed on the system.
 /// This is an internal helper that allows injecting a package manager for testing.
+///
+/// On Linux, the check is layered so that virtual environments and custom
+/// prefixes (Nix shells, conda envs, sysroots) stay compatible with it:
+/// tools are probed on `PATH` first, then known library packages are probed
+/// in generic prefix locations (pkg-config, `$PREFIX`/`$CONDA_PREFIX`,
+/// `/usr/local`, `/usr`), and only the leftovers fall back to the
+/// distribution package database. An unknown or missing package manager does
+/// not fail the whole check; the remaining packages are reported missing.
 ///
 /// # Arguments
 ///
@@ -433,6 +817,18 @@ fn check_tools_with_package_manager(
                         true
                     }
                 }
+            });
+
+            // Virtual environments and custom prefixes (Nix shells, conda
+            // envs, sysroots) provide packages outside the distribution
+            // package database. Probe generic locations first so a
+            // prefix-provided package is not reported missing only because
+            // the host package manager cannot see it.
+            list_of_required_tools.retain(|&tool| {
+                if package_probe(tool).is_none() {
+                    return true;
+                }
+                !check_package_in_generic_locations(tool)
             });
 
             // now check if the tools are installed with the package manager
@@ -504,7 +900,11 @@ fn check_tools_with_package_manager(
                 Some("nix") => {
                     // No queryable system package database: anything not found
                     // on PATH above is missing.
-                    unsatisfied.extend(list_of_required_tools);
+                    for tool in list_of_required_tools {
+                        if !unsatisfied.contains(&tool) {
+                            unsatisfied.push(tool);
+                        }
+                    }
                 }
                 Some("zypper") => {
                     for tool in list_of_required_tools {
@@ -527,7 +927,19 @@ fn check_tools_with_package_manager(
                     }
                 }
                 _ => {
-                    return Err("Unsupported package manager".to_string());
+                    // No distribution package database to query (unknown distro,
+                    // containers, prefix-only environments). The generic probe
+                    // above already satisfied what it could; report the rest as
+                    // missing instead of failing the whole check.
+                    debug!(
+                        "No package manager query available for: {:?}",
+                        list_of_required_tools
+                    );
+                    for tool in list_of_required_tools {
+                        if !unsatisfied.contains(&tool) {
+                            unsatisfied.push(tool);
+                        }
+                    }
                 }
             }
         }
@@ -1438,7 +1850,13 @@ pub async fn install_prerequisites(
                     ));
                 }
                 _ => {
-                    return Err("Unsupported package manager".to_string());
+                    return Err(format!(
+                                    "No usable system package manager found to install packages. \
+                                    Fix: Install these packages inside your environment yourself \
+                                    (system package manager, nix shell, conda, or custom prefix), \
+                                    then rerun eim: {}\nDocs: EIM-E103 in the EIM troubleshooting guide",
+                                    packages_list.join(", ")
+                                ));
                 }
             }
         }
@@ -1756,24 +2174,16 @@ mod tests {
         assert!(!result.shell_failed);
     }
 
-    // Test that check_tools_with_package_manager returns an error (not a panic)
-    // when package_manager is None on Linux.
+    // On Linux, a missing package manager (unknown distro, containers,
+    // prefix-only environments) must not fail the whole check: what PATH or
+    // the generic prefix probes satisfy counts as satisfied, the rest is
+    // reported as missing.
     #[test]
     #[cfg(target_os = "linux")]
     fn test_check_tools_installed_with_none_package_manager() {
-        // On Linux, when package_manager is None (unsupported distro),
-        // the function should return an Err, not panic
-        let tools = vec!["git", "cmake"];
-        let result = check_tools_with_package_manager(tools, None);
-
-        // Should return error message about unsupported package manager
-        assert!(result.is_err());
-        let err_msg = result.unwrap_err();
-        assert!(
-            err_msg.contains("Unsupported package manager"),
-            "Expected error message to contain 'Unsupported package manager', got: {}",
-            err_msg
-        );
+        // A tool name that cannot exist anywhere must be reported missing, not error.
+        let result = check_tools_with_package_manager(vec!["eim-nonexistent-tool-xyz"], None);
+        assert_eq!(result, Ok(vec!["eim-nonexistent-tool-xyz"]));
     }
 
     // Test that check_tools_with_package_manager works correctly with a valid package manager
@@ -1805,20 +2215,144 @@ mod tests {
         }
     }
 
-    // Test that check_tools_with_package_manager returns error for unknown package manager
+    // Test that check_tools_with_package_manager reports leftovers as missing
+    // for an unknown package manager instead of failing the whole check.
     #[test]
     #[cfg(target_os = "linux")]
     fn test_check_tools_installed_with_unknown_package_manager() {
-        let tools = vec!["git", "cmake"];
-        let result = check_tools_with_package_manager(tools, Some("unknown_pm"));
+        let result =
+            check_tools_with_package_manager(vec!["eim-nonexistent-tool-xyz"], Some("unknown_pm"));
+        assert_eq!(result, Ok(vec!["eim-nonexistent-tool-xyz"]));
+    }
 
-        // Should return error message about unsupported package manager
-        assert!(result.is_err());
-        let err_msg = result.unwrap_err();
-        assert!(
-            err_msg.contains("Unsupported package manager"),
-            "Expected error message to contain 'Unsupported package manager', got: {}",
-            err_msg
+    #[test]
+    fn test_package_probe_covers_all_prerequisite_names() {
+        let names = [
+            "libffi-dev",
+            "libffi-devel",
+            "libffi",
+            "libssl-dev",
+            "openssl-devel",
+            "libopenssl-devel",
+            "openssl",
+            "libusb-1.0-0",
+            "libusb-1_0-0",
+            "libusb",
+            "libgcrypt20",
+            "libgcrypt",
+            "libglib2.0-0",
+            "glib2",
+            "glib",
+            "libpixman-1-0",
+            "pixman",
+            "pixman-1",
+            "libsdl2-2.0-0",
+            "libSDL2-2_0-0",
+            "SDL2",
+            "sdl2",
+            "libslirp0",
+            "libslirp",
+        ];
+        for name in names {
+            assert!(
+                package_probe(name).is_some(),
+                "no generic probe for package name: {}",
+                name
+            );
+        }
+        // Plain tools have no generic library probe.
+        assert!(package_probe("cmake").is_none());
+    }
+
+    #[test]
+    fn test_package_probe_dev_and_runtime_semantics() {
+        let dev = package_probe("libssl-dev").unwrap();
+        assert!(dev.pkg_config.is_some());
+        assert!(!dev.headers.is_empty());
+        assert!(dev.libs.is_empty());
+
+        let runtime = package_probe("libusb-1.0-0").unwrap();
+        // Runtime packages must be proven by the shared object itself; their
+        // pkg-config module only resolves library directories, and no headers
+        // are accepted for them.
+        assert!(runtime.pkg_config.is_some());
+        assert!(runtime.headers.is_empty());
+        assert!(!runtime.libs.is_empty());
+    }
+
+    #[test]
+    fn test_parse_flag_dirs() {
+        let dirs = parse_flag_dirs(
+            "-L/nix/store/abc-libusb-1.0/lib -L/opt/conda/lib -lfoo -Wl,-rpath",
+            "-L",
         );
+        assert_eq!(
+            dirs,
+            vec![
+                PathBuf::from("/nix/store/abc-libusb-1.0/lib"),
+                PathBuf::from("/opt/conda/lib")
+            ]
+        );
+    }
+
+    #[test]
+    fn test_parse_include_flag_dirs() {
+        let dirs = parse_include_flag_dirs(
+            "-isystem /nix/store/abc-openssl/include -I/opt/conda/include -DFOO",
+        );
+        assert_eq!(
+            dirs,
+            vec![
+                PathBuf::from("/nix/store/abc-openssl/include"),
+                PathBuf::from("/opt/conda/include")
+            ]
+        );
+    }
+
+    #[test]
+    fn test_prerequisites_fall_back_to_distro_independent_names() {
+        // On NixOS the fallback names are valid nixpkgs attributes, so the
+        // recovery command `nix shell nixpkgs#<pkg>` works with them.
+        let general_nix = general_prerequisites_for(Some("nix"));
+        assert_eq!(general_nix, vec!["libffi", "libusb1", "openssl"]);
+        assert!(general_nix.iter().all(|name| package_probe(name).is_some()));
+
+        let qemu_nix = qemu_prerequisites_for(Some("nix"));
+        assert_eq!(
+            qemu_nix,
+            vec!["libgcrypt", "glib", "pixman", "SDL2", "libslirp"]
+        );
+        assert!(qemu_nix.iter().all(|name| package_probe(name).is_some()));
+
+        // Unrecognized package managers get distro-independent names too,
+        // all probe-able.
+        let general_unknown = general_prerequisites_for(None);
+        assert_eq!(general_unknown, vec!["libffi", "libusb", "openssl"]);
+        assert!(general_unknown
+            .iter()
+            .all(|name| package_probe(name).is_some()));
+
+        let qemu_unknown = qemu_prerequisites_for(None);
+        assert_eq!(
+            qemu_unknown,
+            vec!["libgcrypt", "glib", "pixman", "sdl2", "libslirp"]
+        );
+        assert!(qemu_unknown
+            .iter()
+            .all(|name| package_probe(name).is_some()));
+
+        // Detected package managers keep their distro-specific names.
+        assert_eq!(
+            general_prerequisites_for(Some("apt")),
+            vec!["libffi-dev", "libusb-1.0-0", "libssl-dev"]
+        );
+    }
+
+    #[test]
+    fn test_lib_file_matches_versioned_sonames_only() {
+        assert!(lib_file_matches("libssl.so", "libssl.so"));
+        assert!(lib_file_matches("libssl.so", "libssl.so.3"));
+        assert!(!lib_file_matches("libssl.so", "libssl3.so"));
+        assert!(!lib_file_matches("libssl.so", "libssl.so.3.tmp"));
     }
 }
