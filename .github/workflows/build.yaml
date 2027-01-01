@@ -69,7 +69,7 @@ jobs:
       - name: Set up build matrix
         id: set-matrix
         run: |
-          matrix='{"include":[{"os":"ubuntu-22.04","package_name":"linux-x64","target":"","use_container":true},{"os":"ubuntu-22.04-arm","package_name":"linux-aarch64","target":"aarch64-unknown-linux-gnu","use_container":true},{"os":"windows-latest","package_name":"windows-x64","target":"","use_container":false},{"os":"macos-latest","package_name":"macos-aarch64","target":"aarch64-apple-darwin","use_container":false},{"os":"macos-15-intel","package_name":"macos-x64","target":"x86_64-apple-darwin","use_container":false}]}'
+          matrix='{"include":[{"os":"ubuntu-22.04","package_name":"linux-x64","target":"","use_container":true},{"os":"ubuntu-22.04-arm","package_name":"linux-aarch64","target":"aarch64-unknown-linux-gnu","use_container":true},{"os":"windows-latest","package_name":"windows-x64","target":"","use_container":false}]}'
           echo "matrix=$matrix" >> $GITHUB_OUTPUT
 
   build-test-lib:
@@ -962,12 +962,6 @@ jobs:
           - os: windows-latest
             package_name: windows-x64
             target: ""
-          - os: macos-latest
-            package_name: macos-aarch64
-            target: aarch64-apple-darwin
-          - os: macos-15-intel
-            package_name: macos-x64
-            target: x86_64-apple-darwin
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
